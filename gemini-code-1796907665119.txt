@@ -1,0 +1,7 @@
+google-genai
+google-api-python-client
+google-auth
+python-docx
+pandas
+openpyxl
+streamlit

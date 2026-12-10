@@ -1,0 +1,511 @@
+import io
+import json
+from datetime import datetime
+import pandas as pd
+import streamlit as st
+from docx import Document
+from google import genai
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+
+SCOPES = [
+    "https://www.googleapis.com/auth/forms.body",
+    "https://www.googleapis.com/auth/forms.responses.readonly",
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/spreadsheets",
+]
+
+MODEL_NAME = "gemini-2.5-flash"
+
+st.set_page_config(page_title="Forms Test & Formativno Vrednovanje", layout="wide")
+
+
+@st.cache_resource
+def get_gemini_client():
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+@st.cache_resource
+def get_credentials():
+    info = dict(st.secrets["gcp_service_account"])
+    return service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
+
+
+@st.cache_resource
+def get_forms_service():
+    return build("forms", "v1", credentials=get_credentials())
+
+
+@st.cache_resource
+def get_drive_service():
+    return build("drive", "v3", credentials=get_credentials())
+
+
+@st.cache_resource
+def get_sheets_service():
+    return build("sheets", "v4", credentials=get_credentials())
+
+
+def ensure_sheets_tabs(sheets_service, spreadsheet_id: str):
+    meta = sheets_service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
+    existing = {s["properties"]["title"] for s in meta.get("sheets", [])}
+    requests = []
+    for tab in ["Testovi", "Rezultati"]:
+        if tab not in existing:
+            requests.append({"addSheet": {"properties": {"title": tab}}})
+    if requests:
+        sheets_service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id, body={"requests": requests}
+        ).execute()
+
+    # Zaglavlja ako su listovi prazni
+    res_t = sheets_service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id, range="Testovi!A1:E1"
+    ).execute()
+    if "values" not in res_t:
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id,
+            range="Testovi!A1:E1",
+            valueInputOption="RAW",
+            body={"values": [["FormID", "Datum", "Ishod", "PitanjaJSON", "LinkZaUcenike"]]},
+        ).execute()
+
+    res_r = sheets_service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id, range="Rezultati!A1:F1"
+    ).execute()
+    if "values" not in res_r:
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id,
+            range="Rezultati!A1:F1",
+            valueInputOption="RAW",
+            body={"values": [["FormID", "Datum", "Ucenik", "Bodovi", "Postotak", "FormativnoVrednovanje"]]},
+        ).execute()
+
+
+def save_test_to_sheet(sheets_service, spreadsheet_id: str, form_id: str, outcome: str, questions: list[dict], link: str):
+    ensure_sheets_tabs(sheets_service, spreadsheet_id)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    row = [[form_id, now_str, outcome, json.dumps(questions, ensure_ascii=False), link]]
+    sheets_service.spreadsheets().values().append(
+        spreadsheetId=spreadsheet_id,
+        range="Testovi!A:E",
+        valueInputOption="RAW",
+        body={"values": row},
+    ).execute()
+
+
+def load_test_from_sheet(sheets_service, spreadsheet_id: str, form_id: str) -> tuple[str, list[dict]] | None:
+    ensure_sheets_tabs(sheets_service, spreadsheet_id)
+    res = sheets_service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id, range="Testovi!A2:E"
+    ).execute()
+    for row in reversed(res.get("values", [])):
+        if len(row) >= 4 and row[0].strip() == form_id.strip():
+            return row[2], json.loads(row[3])
+    return None
+
+
+def save_results_to_sheet(sheets_service, spreadsheet_id: str, form_id: str, results: list[dict]):
+    if not results:
+        return
+    ensure_sheets_tabs(sheets_service, spreadsheet_id)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    rows = [
+        [form_id, now_str, r["Učenik"], r["Bodovi"], r["Postotak"], r["Formativno vrednovanje"]]
+        for r in results
+    ]
+    sheets_service.spreadsheets().values().append(
+        spreadsheetId=spreadsheet_id,
+        range="Rezultati!A:F",
+        valueInputOption="RAW",
+        body={"values": rows},
+    ).execute()
+
+
+def share_form_with_email(drive_service, file_id: str, email: str):
+    if not email or "@" not in email:
+        return
+    try:
+        drive_service.permissions().create(
+            fileId=file_id,
+            body={"type": "user", "role": "writer", "emailAddress": email.strip()},
+            fields="id",
+        ).execute()
+    except Exception as e:
+        st.warning(f"Forma je izrađena, ali dijeljenje na e-mail nije uspjelo: {e}")
+
+
+def generate_questions(client: genai.Client, outcome_or_topic: str, num_mcq: int, num_open: int) -> list[dict]:
+    prompt = f"""
+    Ti si iskusan učitelj/nastavnik. Na temelju zadanog ishoda ili teme izradi:
+    - {num_mcq} pitanja višestrukog izbora (4 ponuđena odgovora, 1 bod po pitanju)
+    - {num_open} pitanja otvorenog tipa za kratak odgovor (maksimalno 2 boda po pitanju)
+
+    Ishod / tema: "{outcome_or_topic}"
+
+    Vrati ISKLJUČIVO valjani JSON (bez ```json oznaka) u ovom formatu:
+    [
+      {{
+        "type": "mcq",
+        "max_points": 1,
+        "question": "Tekst pitanja višestrukog izbora",
+        "options": ["Opcija A", "Opcija B", "Opcija C", "Opcija D"],
+        "correct_answer": "Točan odgovor (točno jedan od elemenata iz options)",
+        "rubric_or_key": "Kratko objašnjenje točnog odgovora",
+        "sub_skill": "Naziv pod-ishoda ili koncepta"
+      }},
+      {{
+        "type": "open",
+        "max_points": 2,
+        "question": "Pitanje otvorenog tipa koje traži kratko objašnjenje ili primjer",
+        "options": [],
+        "correct_answer": "",
+        "rubric_or_key": "Ključni elementi i kriteriji za 2 boda i 1 bod",
+        "sub_skill": "Naziv pod-ishoda ili koncepta"
+      }}
+    ]
+    """
+    response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+    raw = response.text.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    return json.loads(raw.strip())
+
+
+def create_google_form(service, title: str, questions: list[dict]) -> tuple[str, str]:
+    created = service.forms().create(body={"info": {"title": title, "documentTitle": title}}).execute()
+    form_id = created["formId"]
+    responder_uri = created["responderUri"]
+
+    requests_body = [
+        {
+            "updateSettings": {
+                "settings": {"quizSettings": {"isQuiz": True}},
+                "updateMask": "quizSettings.isQuiz",
+            }
+        },
+        {
+            "createItem": {
+                "item": {
+                    "title": "Ime i prezime učenika",
+                    "questionItem": {"question": {"required": True, "textQuestion": {}}},
+                },
+                "location": {"index": 0},
+            }
+        },
+    ]
+
+    for idx, q in enumerate(questions, start=1):
+        q_type = q.get("type", "mcq")
+        max_pts = int(q.get("max_points", 1 if q_type == "mcq" else 2))
+        title_text = f"{q['question']} [{q['sub_skill']}]"
+
+        if q_type == "mcq" and q.get("options"):
+            question_payload = {
+                "required": True,
+                "grading": {
+                    "pointValue": max_pts,
+                    "correctAnswers": {"answers": [{"value": q["correct_answer"]}]},
+                },
+                "choiceQuestion": {
+                    "type": "RADIO",
+                    "options": [{"value": opt} for opt in q["options"]],
+                    "shuffle": True,
+                },
+            }
+        else:
+            question_payload = {
+                "required": True,
+                "grading": {"pointValue": max_pts},
+                "textQuestion": {"paragraph": False},
+            }
+
+        requests_body.append(
+            {
+                "createItem": {
+                    "item": {
+                        "title": title_text,
+                        "questionItem": {"question": question_payload},
+                    },
+                    "location": {"index": idx},
+                }
+            }
+        )
+
+    service.forms().batchUpdate(formId=form_id, body={"requests": requests_body}).execute()
+    return form_id, responder_uri
+
+
+def grade_open_answer(client: genai.Client, outcome: str, question: str, rubric: str, max_points: int, student_answer: str) -> tuple[int, str]:
+    if not student_answer.strip():
+        return 0, "Učenik nije upisao odgovor."
+
+    prompt = f"""
+    Ti si pravedan i konstruktivan učitelj/nastavnik. Ocijeni kratki odgovor učenika.
+    Ishod/tema: "{outcome}"
+    Pitanje: "{question}"
+    Kriterij: "{rubric}"
+    Maksimalan broj bodova: {max_points}
+    Odgovor učenika: "{student_answer}"
+
+    Vrati ISKLJUČIVO valjani JSON (bez ```json oznaka):
+    {{
+      "points": <cijeli broj od 0 do {max_points}>,
+      "comment": "Kratak komentar zašto je dodijeljen taj broj bodova i što nedostaje"
+    }}
+    """
+    resp = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+    raw = resp.text.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    parsed = json.loads(raw.strip())
+    pts = max(0, min(int(parsed.get("points", 0)), max_points))
+    return pts, parsed.get("comment", "")
+
+
+def generate_formative_feedback(client: genai.Client, student_name: str, outcome: str, score: int, total: int, details: list[dict]) -> str:
+    prompt = f"""
+    Napiši kratko, poticajno i konkretno formativno vrednovanje na hrvatskom jeziku za učenika/učenicu.
+    Učenik: {student_name}
+    Ishod/tema: {outcome}
+    Ostvareni bodovi: {score}/{total}
+
+    Detalji po pitanjima:
+    {json.dumps(details, ensure_ascii=False, indent=2)}
+
+    Strukturiraj u 3 kratke natuknice:
+    1. **Što je dobro usvojeno:** ...
+    2. **Gdje treba doraditi:** ...
+    3. **Sljedeći korak:** ...
+    """
+    resp = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+    return resp.text.strip()
+
+
+def grade_all_responses(client: genai.Client, service, form_id: str, outcome: str, questions: list[dict]) -> list[dict]:
+    form_meta = service.forms().get(formId=form_id).execute()
+    q_map = {}
+    student_name_qid = None
+
+    for item in form_meta.get("items", []):
+        title = item.get("title", "")
+        q_item = item.get("questionItem", {}).get("question", {})
+        qid = q_item.get("questionId")
+        if not qid:
+            continue
+        if "Ime i prezime" in title:
+            student_name_qid = qid
+        else:
+            clean_q = title.rsplit(" [", 1)[0]
+            matched = next((q for q in questions if q["question"] == clean_q), None)
+            q_type = matched.get("type", "mcq") if matched else "mcq"
+            max_pts = int(matched.get("max_points", 1 if q_type == "mcq" else 2)) if matched else 1
+            q_map[qid] = {
+                "type": q_type,
+                "max_points": max_pts,
+                "question": clean_q,
+                "correct_answer": matched.get("correct_answer", "") if matched else "",
+                "rubric_or_key": matched.get("rubric_or_key", "") if matched else "",
+                "sub_skill": matched.get("sub_skill", outcome) if matched else outcome,
+            }
+
+    responses_data = service.forms().responses().list(formId=form_id).execute()
+    rows = []
+
+    for resp in responses_data.get("responses", []):
+        answers = resp.get("answers", {})
+        student_name = "Nepoznat učenik"
+        if student_name_qid and student_name_qid in answers:
+            txt_ans = answers[student_name_qid].get("textAnswers", {}).get("answers", [])
+            if txt_ans:
+                student_name = txt_ans[0].get("value", student_name)
+
+        score = 0
+        total = sum(m["max_points"] for m in q_map.values())
+        details = []
+
+        for qid, meta in q_map.items():
+            if meta["type"] == "mcq":
+                chosen = ""
+                if qid in answers:
+                    c_ans = answers[qid].get("choiceAnswers", {}).get("answers", [])
+                    if c_ans:
+                        chosen = c_ans[0].get("value", "")
+                pts = meta["max_points"] if chosen == meta["correct_answer"] else 0
+                score += pts
+                details.append({
+                    "type": "mcq",
+                    "sub_skill": meta["sub_skill"],
+                    "question": meta["question"],
+                    "student_answer": chosen,
+                    "correct_answer": meta["correct_answer"],
+                    "earned_points": pts,
+                    "max_points": meta["max_points"],
+                })
+            else:
+                open_ans = ""
+                if qid in answers:
+                    t_ans = answers[qid].get("textAnswers", {}).get("answers", [])
+                    if t_ans:
+                        open_ans = t_ans[0].get("value", "")
+                pts, ai_comment = grade_open_answer(
+                    client, outcome, meta["question"], meta["rubric_or_key"], meta["max_points"], open_ans
+                )
+                score += pts
+                details.append({
+                    "type": "open",
+                    "sub_skill": meta["sub_skill"],
+                    "question": meta["question"],
+                    "student_answer": open_ans,
+                    "ai_comment": ai_comment,
+                    "earned_points": pts,
+                    "max_points": meta["max_points"],
+                })
+
+        formative = generate_formative_feedback(client, student_name, outcome, score, total, details)
+        pct = round((score / total) * 100) if total else 0
+
+        rows.append({
+            "Učenik": student_name,
+            "Bodovi": f"{score}/{total}",
+            "Postotak": f"{pct}%",
+            "Formativno vrednovanje": formative,
+        })
+
+    return rows
+
+
+def build_docx_bytes(outcome: str, results: list[dict]) -> bytes:
+    doc = Document()
+    doc.add_heading("Formativno vrednovanje učenika", level=1)
+    doc.add_paragraph(f"Tema / ishod: {outcome}")
+    for r in results:
+        doc.add_heading(f"{r['Učenik']} — {r['Bodovi']} ({r['Postotak']})", level=2)
+        doc.add_paragraph(r["Formativno vrednovanje"])
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def build_excel_bytes(results: list[dict]) -> bytes:
+    df = pd.DataFrame(results)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Formativno vrednovanje")
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# ---------------- UI ----------------
+st.title("📝 Generator Google Forms testa i formativnog vrednovanja")
+
+if "form_id" not in st.session_state:
+    st.session_state.form_id = ""
+if "responder_uri" not in st.session_state:
+    st.session_state.responder_uri = ""
+if "questions" not in st.session_state:
+    st.session_state.questions = None
+if "results" not in st.session_state:
+    st.session_state.results = None
+
+spreadsheet_id = st.secrets["SPREADSHEET_ID"]
+
+tab1, tab2 = st.tabs(["1️⃣ Izrada testa u Google Formsu", "2️⃣ Ispravljanje i formativno vrednovanje"])
+
+with tab1:
+    outcome_input = st.text_area(
+        "Upiši temu ili obrazovni ishod",
+        placeholder="npr. Učenik razlikuje obnovljive i neobnovljive izvore energije te objašnjava njihov utjecaj na okoliš.",
+        height=90,
+    )
+    teacher_email = st.text_input(
+        "Tvoj Gmail (opcionalno — ako želiš vidjeti i uređivati formu na svom Google Driveu)",
+        placeholder="ucitelj@gmail.com",
+    )
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        num_mcq = st.number_input("Broj pitanja višestrukog izbora (1 bod)", min_value=1, max_value=15, value=4)
+    with col_b:
+        num_open = st.number_input("Broj pitanja otvorenog tipa - kratki odgovor (2 boda)", min_value=0, max_value=10, value=2)
+
+    if st.button("Generiraj pitanja i izradi Google Form", type="primary"):
+        if not outcome_input.strip():
+            st.warning("Unesi temu ili obrazovni ishod.")
+        else:
+            with st.spinner("Generiram pitanja, kreiram formu i spremam u Google Sheets..."):
+                client = get_gemini_client()
+                forms_srv = get_forms_service()
+                drive_srv = get_drive_service()
+                sheets_srv = get_sheets_service()
+
+                qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
+                form_id, link = create_google_form(forms_srv, f"Provjera: {outcome_input.strip()[:60]}", qs)
+                share_form_with_email(drive_srv, form_id, teacher_email)
+                save_test_to_sheet(sheets_srv, spreadsheet_id, form_id, outcome_input.strip(), qs, link)
+
+                st.session_state.form_id = form_id
+                st.session_state.responder_uri = link
+                st.session_state.questions = qs
+
+    if st.session_state.responder_uri:
+        st.success("Test je kreiran i spremljen! Sačuvaj Form ID za kasnije ispravljanje.")
+        st.markdown(f"**Poveznica za učenike:** {st.session_state.responder_uri}")
+        st.markdown("**Form ID (kopiraj i sačuvaj):**")
+        st.code(st.session_state.form_id, language="text")
+
+    if st.session_state.questions:
+        with st.expander("Pregled generiranih pitanja i kriterija"):
+            st.json(st.session_state.questions)
+
+with tab2:
+    form_id_input = st.text_input(
+        "Unesi Form ID testa",
+        value=st.session_state.form_id,
+    )
+
+    if st.button("Ispravi odgovore i izradi formativno vrednovanje", type="primary"):
+        if not form_id_input.strip():
+            st.error("Unesi Form ID testa.")
+        else:
+            with st.spinner("Učitavam test iz Google Sheetsa, ocjenjujem odgovore i pišem formativno vrednovanje..."):
+                client = get_gemini_client()
+                forms_srv = get_forms_service()
+                sheets_srv = get_sheets_service()
+
+                loaded = load_test_from_sheet(sheets_srv, spreadsheet_id, form_id_input.strip())
+                if not loaded:
+                    st.error("Test s tim Form ID-jem nije pronađen u tablici.")
+                else:
+                    outcome_loaded, qs_loaded = loaded
+                    res = grade_all_responses(client, forms_srv, form_id_input.strip(), outcome_loaded, qs_loaded)
+                    save_results_to_sheet(sheets_srv, spreadsheet_id, form_id_input.strip(), res)
+                    st.session_state.results = res
+                    st.session_state.loaded_outcome = outcome_loaded
+
+    if st.session_state.results is not None:
+        results_list = st.session_state.results
+        if len(results_list) == 0:
+            st.info("Još nema zaprimljenih odgovora učenika na ovoj formi.")
+        else:
+            st.dataframe(pd.DataFrame(results_list), use_container_width=True)
+            col_dl1, col_dl2 = st.columns(2)
+            with col_dl1:
+                st.download_button(
+                    label="⬇️ Preuzmi tablicu (.xlsx)",
+                    data=build_excel_bytes(results_list),
+                    file_name="formativno_vrednovanje.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            with col_dl2:
+                st.download_button(
+                    label="⬇️ Preuzmi dokument (.docx)",
+                    data=build_docx_bytes(getattr(st.session_state, "loaded_outcome", ""), results_list),
+                    file_name="formativno_vrednovanje.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )

@@ -26,8 +26,10 @@ def get_gemini_client():
 
 
 @st.cache_resource
+@st.cache_resource
 def get_credentials():
-    info = dict(st.secrets["gcp_service_account"])
+    raw_json = st.secrets["GCP_SERVICE_ACCOUNT_JSON"]
+    info = json.loads(raw_json) if isinstance(raw_json, str) else dict(raw_json)
     return service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
 
 

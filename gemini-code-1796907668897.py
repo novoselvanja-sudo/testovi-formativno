@@ -453,6 +453,7 @@ with tab1:
                     st.write(link)
                     if teacher_email:
                         share_form_with_email(drive_srv, form_id, teacher_email)
+                    save_test_to_sheet(sheets_srv, spreadsheet_id, form_id, outcome_input.strip(), qs, link)
                 except Exception as e:
                     st.warning("Google Form nije izrađen zbog greške na poslužitelju (npr. 500). Pitanja su pripremljena ispod:")
                     st.caption(f"Detalj greške: {e}")
@@ -465,7 +466,7 @@ with tab1:
                            st.caption(f"Točan odgovor: {q['correct_answer']}")
                        if q.get("rubric_or_key"):
                           st.caption(f"Kriterij / ključ: {q['rubric_or_key']}")
-                save_test_to_sheet(sheets_srv, spreadsheet_id, form_id, outcome_input.strip(), qs, link)
+        
 
                 st.session_state.form_id = form_id
                 st.session_state.responder_uri = link

@@ -449,7 +449,6 @@ with tab1:
                 qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
                 form_id = None
                 link = None
-                try:
                   st.session_state.setdefault("qs", [])
 st.session_state.setdefault("outcome", "")
 

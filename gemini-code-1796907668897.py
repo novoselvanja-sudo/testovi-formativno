@@ -11,6 +11,7 @@ from google import genai
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 SCOPES = [
     "https://www.googleapis.com/auth/forms.body",
@@ -301,7 +302,9 @@ def validate_questions(raw_questions: list) -> list[dict]:
 
 
 def create_google_form(service, title: str, questions: list[dict]) -> tuple[str, str]:
-    created = service.forms().create(body={"info": {"title": title, "documentTitle": title}}).execute()
+    created = service.forms().create(
+        body={"info": {"title": title, "documentTitle": title}}
+    ).execute(num_retries=3)  # ponavlja zahtjev uz razmak ako Google vrati 5xx
     form_id = created["formId"]
     responder_uri = created["responderUri"]
 
@@ -360,7 +363,9 @@ def create_google_form(service, title: str, questions: list[dict]) -> tuple[str,
             }
         )
 
-    service.forms().batchUpdate(formId=form_id, body={"requests": requests_body}).execute()
+    service.forms().batchUpdate(
+        formId=form_id, body={"requests": requests_body}
+    ).execute(num_retries=3)
     return form_id, responder_uri
 
 
@@ -649,6 +654,16 @@ with tab1:
                             "Forma je izrađena, ali spremanje u Google Sheets nije uspjelo "
                             f"(provjeri je li tablica podijeljena sa servisnim računom). Detalji: {e}"
                         )
+            except HttpError as e:
+                if e.resp.status >= 500:
+                    st.error(
+                        "Google je vratio internu grešku (5xx) i nakon nekoliko pokušaja. "
+                        "Ako se ponavlja svaki put, uzrok je vjerojatno u računu kojim aplikacija "
+                        "pristupa Google Formsu (servisni račun), a ne u pitanjima. "
+                        f"Detalji: {e}"
+                    )
+                else:
+                    st.error(f"Greška pri izradi forme: {e}")
             except Exception as e:
                 st.error(f"Greška pri izradi forme: {e}")
 
@@ -715,3 +730,4 @@ with tab2:
                     file_name="formativno_vrednovanje.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 )
+

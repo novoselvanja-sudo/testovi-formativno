@@ -1,4 +1,11 @@
+U datoteci koju si poslao nalaze se dva problema nastala pri kopiranju:
 
+1. **Na samom kraju datoteke** kod je prekinut usred zadnjeg poziva `st.download_button(...)` (nedostaje `mime=...` i zatvarajuća zagrada `)`).
+2. **U funkciji `publish_form**` URL je pretvoren u Markdown poveznicu (`f"[https://forms.googleapis.com/v1/forms/](https://forms.googleapis.com/v1/forms/){form_id}:setPublishSettings"`), što bi uzrokovalo grešku pri objavi forme.
+
+Ispod je **potpun, čist i ispravljen kod** od prvog do zadnjeg retka — samo ga kopiraj i zamijeni cijeli sadržaj datoteke (bez oznaka ````python` na početku i kraju):
+
+```python
 from __future__ import annotations
 
 import io
@@ -16,9 +23,9 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 SCOPES = [
-    "https://www.googleapis.com/auth/forms.body",
-    "https://www.googleapis.com/auth/forms.responses.readonly",
-    "https://www.googleapis.com/auth/spreadsheets",
+    "[https://www.googleapis.com/auth/forms.body](https://www.googleapis.com/auth/forms.body)",
+    "[https://www.googleapis.com/auth/forms.responses.readonly](https://www.googleapis.com/auth/forms.responses.readonly)",
+    "[https://www.googleapis.com/auth/spreadsheets](https://www.googleapis.com/auth/spreadsheets)",
 ]
 
 MODEL_NAME = "gemini-2.5-flash"
@@ -53,7 +60,7 @@ def get_credentials():
     return Credentials(
         token=None,
         refresh_token=st.secrets["OAUTH_REFRESH_TOKEN"],
-        token_uri="https://oauth2.googleapis.com/token",
+        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
         client_id=st.secrets["OAUTH_CLIENT_ID"],
         client_secret=st.secrets["OAUTH_CLIENT_SECRET"],
         scopes=SCOPES,
@@ -220,8 +227,9 @@ def publish_form(credentials, form_id: str):
     i ne primaju odgovore dok se eksplicitno ne objave (forms.setPublishSettings).
     """
     session = AuthorizedSession(credentials)
+    url = "https://forms.googleapis.com/v1/forms/" + form_id + ":setPublishSettings"
     resp = session.post(
-        f"[https://forms.googleapis.com/v1/forms/](https://forms.googleapis.com/v1/forms/){form_id}:setPublishSettings",
+        url,
         json={
             "publishSettings": {
                 "publishState": {"isPublished": True, "isAcceptingResponses": True}
@@ -812,4 +820,4 @@ with tab2:
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 )
 
-
+```

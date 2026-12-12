@@ -449,9 +449,8 @@ with tab1:
                 qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
                 form_id = None
                 link = None
-                  st.session_state.setdefault("qs", [])
+                st.session_state.setdefault("qs", [])
 st.session_state.setdefault("outcome", "")
-
 if st.button("Generiraj pitanja", type="primary"):
     if not outcome_input.strip():
         st.warning("Najprije upiši temu ili obrazovni ishod.")

@@ -452,7 +452,7 @@ with tab1:
                     st.success("Google Form je izrađen.")
                     st.write(link)
                     if teacher_email:
-                    share_form_with_email(drive_srv, form_id, teacher_email)
+                        share_form_with_email(drive_srv, form_id, teacher_email)
                 except Exception as e:
                     st.warning("Google Form nije izrađen zbog greške na poslužitelju (npr. 500). Pitanja su pripremljena ispod:")
                     st.caption(f"Detalj greške: {e}")

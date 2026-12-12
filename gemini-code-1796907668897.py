@@ -450,25 +450,38 @@ with tab1:
                 form_id = None
                 link = None
                 try:
-                    form_id, link = create_google_form(forms_srv, f"Provjera: {outcome_input.strip()[:35]}", qs)
-                    st.success("Google Form je izrađen.")
-                    st.write(link)
-                    if teacher_email:
-                        share_form_with_email(drive_srv, form_id, teacher_email)
-                    save_test_to_sheet(sheets_srv, spreadsheet_id, form_id, outcome_input.strip(), qs, link)
-                except Exception as e:
-                    st.warning("Google Form nije izrađen zbog greške na poslužitelju (npr. 500). Pitanja su pripremljena ispod:")
-                    st.caption(f"Detalj greške: {e}")
-                    st.subheader("Generirana pitanja")
-                    for i, q in enumerate(qs, start=1):
-                       st.markdown(f"**{i}. ({q.get('max_points', '')} bod.)** {q.get('question', '')}")
-                       if q.get("options"):
-                           st.write("Odgovori:", ", ".join(q["options"]))
-                       if q.get("correct_answer"):
-                           st.caption(f"Točan odgovor: {q['correct_answer']}")
-                       if q.get("rubric_or_key"):
-                          st.caption(f"Kriterij / ključ: {q['rubric_or_key']}")
-        
+                  st.session_state.setdefault("qs", [])
+st.session_state.setdefault("outcome", "")
+
+if st.button("Generiraj pitanja", type="primary"):
+    if not outcome_input.strip():
+        st.warning("Najprije upiši temu ili obrazovni ishod.")
+    else:
+        try:
+            with st.spinner("Generiram pitanja i kriterije..."):
+                # Ovdje ostavi svoj postojeći poziv funkcije koja vraća listu pitanja (qs):
+                qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
+
+            if not qs:
+                st.error("Nisu generirana pitanja. Pokušaj ponovno.")
+            else:
+                st.session_state["qs"] = qs
+                st.session_state["outcome"] = outcome_input.strip()
+                st.success("Pitanja i kriteriji su generirani i spremljeni.")
+        except Exception as e:
+            st.error(f"Greška pri generiranju pitanja: {e}")
+
+if st.session_state["qs"]:
+    with st.expander("Pregled generiranih pitanja i kriterija", expanded=True):
+        for i, q in enumerate(st.session_state["qs"], start=1):
+            st.markdown(f"**{i}. ({q.get('max_points', 1)} bod.)** {q.get('question', '')}")
+            if q.get("options"):
+                st.write("Odgovori:", ", ".join(q["options"]))
+            if q.get("correct_answer"):
+                st.markdown(f"**Točan odgovor:** {q['correct_answer']}")
+            if q.get("rubric_or_key"):
+                st.markdown(f"**Kriterij / ključ:** {q['rubric_or_key']}")
+            st.divider()
 
                 st.session_state.form_id = form_id
                 st.session_state.responder_uri = link

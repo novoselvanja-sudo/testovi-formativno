@@ -447,7 +447,7 @@ with tab1:
                 sheets_srv = get_sheets_service()
 
                 qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
-                form_id, link = create_google_form(forms_srv, f"Provjera: {outcome_input.strip()[:60]}", qs)
+                form_id, link = create_google_form(forms_srv, "Provjera znanja", qs)
                 share_form_with_email(drive_srv, form_id, teacher_email)
                 save_test_to_sheet(sheets_srv, spreadsheet_id, form_id, outcome_input.strip(), qs, link)
 

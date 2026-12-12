@@ -481,9 +481,9 @@ if st.session_state["qs"]:
                 st.markdown(f"**Kriterij / ključ:** {q['rubric_or_key']}")
             st.divider()
 
-                st.session_state.form_id = form_id
-                st.session_state.responder_uri = link
-                st.session_state.questions = qs
+            st.session_state.form_id = form_id
+            st.session_state.responder_uri = link
+            st.session_state.questions = qs
 
     if st.session_state.responder_uri:
         st.success("Test je kreiran i spremljen! Sačuvaj Form ID za kasnije ispravljanje.")

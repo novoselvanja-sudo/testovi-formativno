@@ -245,19 +245,24 @@ def generate_questions(client: genai.Client, outcome_or_topic: str, num_mcq: int
     return validate_questions(data)
 
 
+def clean_text(value) -> str:
+    """Google Forms ne dopušta prijelome redaka u prikazanom tekstu: sve razmake svodi na jedan razmak."""
+    return " ".join(str(value if value is not None else "").split())
+
+
 def validate_questions(raw_questions: list) -> list[dict]:
     """Čisti i provjerava pitanja da Google Forms API ne odbije zahtjev."""
     valid = []
     for q in raw_questions:
         if not isinstance(q, dict):
             continue
-        question_text = str(q.get("question", "")).strip()
+        question_text = clean_text(q.get("question", ""))
         if not question_text:
             continue
 
         q_type = "open" if q.get("type") == "open" else "mcq"
         # uglate zagrade u pod-ishodu bi pokvarile povezivanje pitanja pri ispravljanju
-        sub_skill = str(q.get("sub_skill") or "Ishod").strip().replace("[", "(").replace("]", ")")
+        sub_skill = clean_text(q.get("sub_skill") or "Ishod").replace("[", "(").replace("]", ")")
 
         cleaned = {
             "type": q_type,
@@ -267,11 +272,11 @@ def validate_questions(raw_questions: list) -> list[dict]:
         }
 
         if q_type == "mcq":
-            options = [str(o).strip() for o in q.get("options", []) if str(o).strip()]
+            options = [clean_text(o) for o in q.get("options", []) if clean_text(o)]
             options = list(dict.fromkeys(options))  # bez duplikata
             if len(options) < 2:
                 continue
-            correct = str(q.get("correct_answer", "")).strip()
+            correct = clean_text(q.get("correct_answer", ""))
             if correct not in options:
                 match = next((o for o in options if o.casefold() == correct.casefold()), None)
                 if match is None:
@@ -644,7 +649,8 @@ with tab1:
                     except Exception as e:
                         st.warning(
                             "Forma je izrađena, ali spremanje u Google Sheets nije uspjelo "
-                            f"(provjeri je li tablica podijeljena sa servisnim računom). Detalji: {e}"
+                            "(provjeri je li Google Sheets API uključen u projektu i pripada li tablica "
+                            f"Google računu kojim si se prijavila u skripti). Detalji: {e}"
                         )
             except HttpError as e:
                 if e.resp.status >= 500:

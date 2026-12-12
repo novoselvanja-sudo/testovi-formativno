@@ -1,4 +1,4 @@
-```python
+
 from __future__ import annotations
 
 import io
@@ -812,4 +812,4 @@ with tab2:
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 )
 
-```
+

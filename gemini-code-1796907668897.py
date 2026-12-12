@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import io
 import json
 from datetime import datetime
+
 import pandas as pd
 import streamlit as st
 from docx import Document
 from google import genai
+from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
@@ -20,12 +24,12 @@ MODEL_NAME = "gemini-2.5-flash"
 st.set_page_config(page_title="Forms Test & Formativno Vrednovanje", layout="wide")
 
 
+# ---------------- Klijenti i servisi ----------------
 @st.cache_resource
 def get_gemini_client():
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
 
-@st.cache_resource
 @st.cache_resource
 def get_credentials():
     raw_json = st.secrets["GCP_SERVICE_ACCOUNT_JSON"]
@@ -48,6 +52,27 @@ def get_sheets_service():
     return build("sheets", "v4", credentials=get_credentials())
 
 
+# ---------------- Pomoćne funkcije ----------------
+def parse_json_response(text: str):
+    """Parsira JSON iz Gemini odgovora (uklanja ```json ograde ako ih ima)."""
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    return json.loads(raw.strip())
+
+
+def gemini_json(client: genai.Client, prompt: str):
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return parse_json_response(response.text)
+
+
+# ---------------- Google Sheets ----------------
 def ensure_sheets_tabs(sheets_service, spreadsheet_id: str):
     meta = sheets_service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
     existing = {s["properties"]["title"] for s in meta.get("sheets", [])}
@@ -73,14 +98,22 @@ def ensure_sheets_tabs(sheets_service, spreadsheet_id: str):
         ).execute()
 
     res_r = sheets_service.spreadsheets().values().get(
-        spreadsheetId=spreadsheet_id, range="Rezultati!A1:F1"
+        spreadsheetId=spreadsheet_id, range="Rezultati!A1:G1"
     ).execute()
     if "values" not in res_r:
         sheets_service.spreadsheets().values().update(
             spreadsheetId=spreadsheet_id,
-            range="Rezultati!A1:F1",
+            range="Rezultati!A1:G1",
             valueInputOption="RAW",
-            body={"values": [["FormID", "Datum", "Ucenik", "Bodovi", "Postotak", "FormativnoVrednovanje"]]},
+            body={"values": [["FormID", "Datum", "Ucenik", "Bodovi", "Postotak", "FormativnoVrednovanje", "ResponseID"]]},
+        ).execute()
+    elif len(res_r["values"][0]) < 7:
+        # starija tablica bez stupca ResponseID: dopuni samo zaglavlje G1
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id,
+            range="Rezultati!G1",
+            valueInputOption="RAW",
+            body={"values": [["ResponseID"]]},
         ).execute()
 
 
@@ -107,23 +140,51 @@ def load_test_from_sheet(sheets_service, spreadsheet_id: str, form_id: str) -> t
     return None
 
 
-def save_results_to_sheet(sheets_service, spreadsheet_id: str, form_id: str, results: list[dict]):
+def save_results_to_sheet(sheets_service, spreadsheet_id: str, form_id: str, results: list[dict]) -> int:
+    """Sprema samo nove rezultate (preskače odgovore koji su već u tablici). Vraća broj dodanih redaka."""
     if not results:
-        return
+        return 0
     ensure_sheets_tabs(sheets_service, spreadsheet_id)
+
+    existing = sheets_service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id, range="Rezultati!A2:G"
+    ).execute().get("values", [])
+
+    fid = form_id.strip()
+    seen_ids = set()      # (FormID, ResponseID) za retke s ResponseID-jem
+    seen_legacy = set()   # (FormID, Učenik, Bodovi) za stare retke bez ResponseID-ja
+    for row in existing:
+        if len(row) < 4 or row[0].strip() != fid:
+            continue
+        if len(row) >= 7 and row[6].strip():
+            seen_ids.add((row[0].strip(), row[6].strip()))
+        else:
+            seen_legacy.add((row[0].strip(), row[2].strip(), row[3].strip()))
+
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    rows = [
-        [form_id, now_str, r["Učenik"], r["Bodovi"], r["Postotak"], r["Formativno vrednovanje"]]
-        for r in results
-    ]
-    sheets_service.spreadsheets().values().append(
-        spreadsheetId=spreadsheet_id,
-        range="Rezultati!A:F",
-        valueInputOption="RAW",
-        body={"values": rows},
-    ).execute()
+    rows = []
+    for r in results:
+        response_id = str(r.get("ResponseID", "")).strip()
+        if response_id and (fid, response_id) in seen_ids:
+            continue
+        if (fid, r["Učenik"].strip(), r["Bodovi"].strip()) in seen_legacy:
+            continue
+        rows.append([
+            fid, now_str, r["Učenik"], r["Bodovi"], r["Postotak"],
+            r["Formativno vrednovanje"], response_id,
+        ])
+
+    if rows:
+        sheets_service.spreadsheets().values().append(
+            spreadsheetId=spreadsheet_id,
+            range="Rezultati!A:G",
+            valueInputOption="RAW",
+            body={"values": rows},
+        ).execute()
+    return len(rows)
 
 
+# ---------------- Google Drive / Forms ----------------
 def share_form_with_email(drive_service, file_id: str, email: str):
     if not email or "@" not in email:
         return
@@ -137,6 +198,27 @@ def share_form_with_email(drive_service, file_id: str, email: str):
         st.warning(f"Forma je izrađena, ali dijeljenje na e-mail nije uspjelo: {e}")
 
 
+def publish_form(credentials, form_id: str):
+    """
+    Forme izrađene preko API-ja nakon 30. 6. 2026. nastaju kao neobjavljene
+    i ne primaju odgovore dok se eksplicitno ne objave (forms.setPublishSettings).
+    """
+    session = AuthorizedSession(credentials)
+    resp = session.post(
+        f"https://forms.googleapis.com/v1/forms/{form_id}:setPublishSettings",
+        json={
+            "publishSettings": {
+                "publishState": {"isPublished": True, "isAcceptingResponses": True}
+            },
+            "updateMask": "publishState",
+        },
+        timeout=30,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"{resp.status_code}: {resp.text}")
+
+
+# ---------------- Generiranje pitanja ----------------
 def generate_questions(client: genai.Client, outcome_or_topic: str, num_mcq: int, num_open: int) -> list[dict]:
     prompt = f"""
     Ti si iskusan učitelj/nastavnik. Na temelju zadanog ishoda ili teme izradi:
@@ -167,13 +249,55 @@ def generate_questions(client: genai.Client, outcome_or_topic: str, num_mcq: int
       }}
     ]
     """
-    response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
-    raw = response.text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    return json.loads(raw.strip())
+    data = gemini_json(client, prompt)
+    # Ako je model vratio objekt s popisom unutra, uzmi popis
+    if isinstance(data, dict):
+        data = next((v for v in data.values() if isinstance(v, list)), [])
+    return validate_questions(data)
+
+
+def validate_questions(raw_questions: list) -> list[dict]:
+    """Čisti i provjerava pitanja da Google Forms API ne odbije zahtjev."""
+    valid = []
+    for q in raw_questions:
+        if not isinstance(q, dict):
+            continue
+        question_text = str(q.get("question", "")).strip()
+        if not question_text:
+            continue
+
+        q_type = "open" if q.get("type") == "open" else "mcq"
+        # uglate zagrade u pod-ishodu bi pokvarile povezivanje pitanja pri ispravljanju
+        sub_skill = str(q.get("sub_skill") or "Ishod").strip().replace("[", "(").replace("]", ")")
+
+        cleaned = {
+            "type": q_type,
+            "question": question_text,
+            "sub_skill": sub_skill,
+            "rubric_or_key": str(q.get("rubric_or_key", "")).strip(),
+        }
+
+        if q_type == "mcq":
+            options = [str(o).strip() for o in q.get("options", []) if str(o).strip()]
+            options = list(dict.fromkeys(options))  # bez duplikata
+            if len(options) < 2:
+                continue
+            correct = str(q.get("correct_answer", "")).strip()
+            if correct not in options:
+                match = next((o for o in options if o.casefold() == correct.casefold()), None)
+                if match is None:
+                    continue  # točan odgovor nije među ponuđenima
+                correct = match
+            cleaned.update({"options": options, "correct_answer": correct, "max_points": 1})
+        else:
+            try:
+                pts = int(q.get("max_points", 2))
+            except (TypeError, ValueError):
+                pts = 2
+            cleaned.update({"options": [], "correct_answer": "", "max_points": max(1, min(pts, 2))})
+
+        valid.append(cleaned)
+    return valid
 
 
 def create_google_form(service, title: str, questions: list[dict]) -> tuple[str, str]:
@@ -240,6 +364,7 @@ def create_google_form(service, title: str, questions: list[dict]) -> tuple[str,
     return form_id, responder_uri
 
 
+# ---------------- Ocjenjivanje ----------------
 def grade_open_answer(client: genai.Client, outcome: str, question: str, rubric: str, max_points: int, student_answer: str) -> tuple[int, str]:
     if not student_answer.strip():
         return 0, "Učenik nije upisao odgovor."
@@ -258,15 +383,12 @@ def grade_open_answer(client: genai.Client, outcome: str, question: str, rubric:
       "comment": "Kratak komentar zašto je dodijeljen taj broj bodova i što nedostaje"
     }}
     """
-    resp = client.models.generate_content(model=MODEL_NAME, contents=prompt)
-    raw = resp.text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    parsed = json.loads(raw.strip())
-    pts = max(0, min(int(parsed.get("points", 0)), max_points))
-    return pts, parsed.get("comment", "")
+    try:
+        parsed = gemini_json(client, prompt)
+        pts = max(0, min(int(parsed.get("points", 0)), max_points))
+        return pts, parsed.get("comment", "")
+    except Exception as e:
+        return 0, f"Automatsko ocjenjivanje nije uspjelo ({e}). Ocijeni ručno."
 
 
 def generate_formative_feedback(client: genai.Client, student_name: str, outcome: str, score: int, total: int, details: list[dict]) -> str:
@@ -284,8 +406,27 @@ def generate_formative_feedback(client: genai.Client, student_name: str, outcome
     2. **Gdje treba doraditi:** ...
     3. **Sljedeći korak:** ...
     """
-    resp = client.models.generate_content(model=MODEL_NAME, contents=prompt)
-    return resp.text.strip()
+    try:
+        resp = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+        return resp.text.strip()
+    except Exception as e:
+        return f"Formativno vrednovanje nije generirano ({e})."
+
+
+def fetch_all_responses(service, form_id: str) -> list[dict]:
+    """Dohvaća sve odgovore (uz straničenje)."""
+    all_responses = []
+    page_token = None
+    while True:
+        kwargs = {"formId": form_id}
+        if page_token:
+            kwargs["pageToken"] = page_token
+        data = service.forms().responses().list(**kwargs).execute()
+        all_responses.extend(data.get("responses", []))
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+    return all_responses
 
 
 def grade_all_responses(client: genai.Client, service, form_id: str, outcome: str, questions: list[dict]) -> list[dict]:
@@ -315,10 +456,9 @@ def grade_all_responses(client: genai.Client, service, form_id: str, outcome: st
                 "sub_skill": matched.get("sub_skill", outcome) if matched else outcome,
             }
 
-    responses_data = service.forms().responses().list(formId=form_id).execute()
     rows = []
 
-    for resp in responses_data.get("responses", []):
+    for resp in fetch_all_responses(service, form_id):
         answers = resp.get("answers", {})
         student_name = "Nepoznat učenik"
         if student_name_qid and student_name_qid in answers:
@@ -334,7 +474,7 @@ def grade_all_responses(client: genai.Client, service, form_id: str, outcome: st
             if meta["type"] == "mcq":
                 chosen = ""
                 if qid in answers:
-                    c_ans = answers[qid].get("choiceAnswers", {}).get("answers", [])
+                    c_ans = answers[qid].get("textAnswers", {}).get("answers", [])
                     if c_ans:
                         chosen = c_ans[0].get("value", "")
                 pts = meta["max_points"] if chosen == meta["correct_answer"] else 0
@@ -376,11 +516,13 @@ def grade_all_responses(client: genai.Client, service, form_id: str, outcome: st
             "Bodovi": f"{score}/{total}",
             "Postotak": f"{pct}%",
             "Formativno vrednovanje": formative,
+            "ResponseID": resp.get("responseId", ""),  # samo za provjeru duplikata, ne prikazuje se
         })
 
     return rows
 
 
+# ---------------- Izvoz ----------------
 def build_docx_bytes(outcome: str, results: list[dict]) -> bytes:
     doc = Document()
     doc.add_heading("Formativno vrednovanje učenika", level=1)
@@ -395,7 +537,7 @@ def build_docx_bytes(outcome: str, results: list[dict]) -> bytes:
 
 
 def build_excel_bytes(results: list[dict]) -> bytes:
-    df = pd.DataFrame(results)
+    df = pd.DataFrame(results).drop(columns=["ResponseID"], errors="ignore")
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="Formativno vrednovanje")
@@ -406,19 +548,22 @@ def build_excel_bytes(results: list[dict]) -> bytes:
 # ---------------- UI ----------------
 st.title("📝 Generator Google Forms testa i formativnog vrednovanja")
 
-if "form_id" not in st.session_state:
-    st.session_state.form_id = ""
-if "responder_uri" not in st.session_state:
-    st.session_state.responder_uri = ""
-if "questions" not in st.session_state:
-    st.session_state.questions = None
-if "results" not in st.session_state:
-    st.session_state.results = None
+# Svi ključevi session_state-a inicijaliziraju se na jednom mjestu
+for key, default in {
+    "form_id": "",
+    "responder_uri": "",
+    "questions": None,   # generirana pitanja (lista rječnika)
+    "outcome": "",       # tema/ishod za koji su pitanja generirana
+    "results": None,
+    "loaded_outcome": "",
+}.items():
+    st.session_state.setdefault(key, default)
 
 spreadsheet_id = st.secrets["SPREADSHEET_ID"]
 
 tab1, tab2 = st.tabs(["1️⃣ Izrada testa u Google Formsu", "2️⃣ Ispravljanje i formativno vrednovanje"])
 
+# ---------- TAB 1: izrada testa ----------
 with tab1:
     outcome_input = st.text_area(
         "Upiši temu ili obrazovni ishod",
@@ -436,96 +581,125 @@ with tab1:
     with col_b:
         num_open = st.number_input("Broj pitanja otvorenog tipa - kratki odgovor (2 boda)", min_value=0, max_value=10, value=2)
 
-    if st.button("Generiraj pitanja i izradi Google Form", type="primary"):
+    # Korak 1: generiranje pitanja
+    if st.button("Generiraj pitanja", type="primary", key="btn_generate"):
         if not outcome_input.strip():
-            st.warning("Unesi temu ili obrazovni ishod.")
+            st.warning("Najprije upiši temu ili obrazovni ishod.")
         else:
-            with st.spinner("Generiram pitanja, kreiram formu i spremam u Google Sheets..."):
-                client = get_gemini_client()
-                forms_srv = get_forms_service()
-                drive_srv = get_drive_service()
-                sheets_srv = get_sheets_service()
+            try:
+                with st.spinner("Generiram pitanja i kriterije..."):
+                    client = get_gemini_client()
+                    qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
 
-                qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
-                form_id = None
-                link = None
-                st.session_state.setdefault("qs", [])
-st.session_state.setdefault("outcome", "")
-if st.button("Generiraj pitanja", type="primary"):
-    if not outcome_input.strip():
-        st.warning("Najprije upiši temu ili obrazovni ishod.")
-    else:
-        try:
-            with st.spinner("Generiram pitanja i kriterije..."):
-                # Ovdje ostavi svoj postojeći poziv funkcije koja vraća listu pitanja (qs):
-                qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
+                if not qs:
+                    st.error("Nisu generirana valjana pitanja. Pokušaj ponovno.")
+                else:
+                    st.session_state.questions = qs
+                    st.session_state.outcome = outcome_input.strip()
+                    # novi set pitanja -> stara forma više ne vrijedi
+                    st.session_state.form_id = ""
+                    st.session_state.responder_uri = ""
+                    st.success(f"Generirano je {len(qs)} pitanja. Pregledaj ih i izradi formu.")
+            except Exception as e:
+                st.error(f"Greška pri generiranju pitanja: {e}")
 
-            if not qs:
-                st.error("Nisu generirana pitanja. Pokušaj ponovno.")
-            else:
-                st.session_state["qs"] = qs
-                st.session_state["outcome"] = outcome_input.strip()
-                st.success("Pitanja i kriteriji su generirani i spremljeni.")
-        except Exception as e:
-            st.error(f"Greška pri generiranju pitanja: {e}")
+    # Korak 2: pregled pitanja + izrada forme
+    if st.session_state.questions:
+        with st.expander("Pregled generiranih pitanja i kriterija", expanded=True):
+            for i, q in enumerate(st.session_state.questions, start=1):
+                st.markdown(f"**{i}. ({q.get('max_points', 1)} bod.)** {q.get('question', '')}")
+                if q.get("options"):
+                    st.write("Odgovori:", ", ".join(q["options"]))
+                if q.get("correct_answer"):
+                    st.markdown(f"**Točan odgovor:** {q['correct_answer']}")
+                if q.get("rubric_or_key"):
+                    st.markdown(f"**Kriterij / ključ:** {q['rubric_or_key']}")
+                st.divider()
 
-if st.session_state["qs"]:
-    with st.expander("Pregled generiranih pitanja i kriterija", expanded=True):
-        for i, q in enumerate(st.session_state["qs"], start=1):
-            st.markdown(f"**{i}. ({q.get('max_points', 1)} bod.)** {q.get('question', '')}")
-            if q.get("options"):
-                st.write("Odgovori:", ", ".join(q["options"]))
-            if q.get("correct_answer"):
-                st.markdown(f"**Točan odgovor:** {q['correct_answer']}")
-            if q.get("rubric_or_key"):
-                st.markdown(f"**Kriterij / ključ:** {q['rubric_or_key']}")
-            st.divider()
+        if st.button("Izradi Google Form i spremi test", type="primary", key="btn_create_form"):
+            try:
+                with st.spinner("Kreiram formu, objavljujem je i spremam u Google Sheets..."):
+                    forms_srv = get_forms_service()
+                    drive_srv = get_drive_service()
+                    sheets_srv = get_sheets_service()
 
-            st.session_state.form_id = form_id
-            st.session_state.responder_uri = link
-            st.session_state.questions = qs
+                    outcome_text = st.session_state.outcome
+                    form_title = f"Test: {outcome_text[:70]}".replace("\n", " ")
+
+                    form_id, link = create_google_form(forms_srv, form_title, st.session_state.questions)
+                    st.session_state.form_id = form_id
+                    st.session_state.responder_uri = link
+
+                    try:
+                        publish_form(get_credentials(), form_id)
+                    except Exception as e:
+                        st.warning(
+                            "Forma je izrađena, ali je nisam uspio objaviti pa učenici možda još ne mogu "
+                            f"slati odgovore. Objavi je ručno u Google Formsu. Detalji: {e}"
+                        )
+
+                    share_form_with_email(drive_srv, form_id, teacher_email)
+
+                    try:
+                        save_test_to_sheet(
+                            sheets_srv, spreadsheet_id, form_id, outcome_text, st.session_state.questions, link
+                        )
+                    except Exception as e:
+                        st.warning(
+                            "Forma je izrađena, ali spremanje u Google Sheets nije uspjelo "
+                            f"(provjeri je li tablica podijeljena sa servisnim računom). Detalji: {e}"
+                        )
+            except Exception as e:
+                st.error(f"Greška pri izradi forme: {e}")
 
     if st.session_state.responder_uri:
-        st.success("Test je kreiran i spremljen! Sačuvaj Form ID za kasnije ispravljanje.")
+        st.success("Test je kreiran! Sačuvaj Form ID za kasnije ispravljanje.")
         st.markdown(f"**Poveznica za učenike:** {st.session_state.responder_uri}")
         st.markdown("**Form ID (kopiraj i sačuvaj):**")
         st.code(st.session_state.form_id, language="text")
 
-    if st.session_state.questions:
-        with st.expander("Pregled generiranih pitanja i kriterija"):
-            st.json(st.session_state.questions)
-
+# ---------- TAB 2: ispravljanje ----------
 with tab2:
     form_id_input = st.text_input(
         "Unesi Form ID testa",
         value=st.session_state.form_id,
     )
 
-    if st.button("Ispravi odgovore i izradi formativno vrednovanje", type="primary"):
+    if st.button("Ispravi odgovore i izradi formativno vrednovanje", type="primary", key="btn_grade"):
         if not form_id_input.strip():
             st.error("Unesi Form ID testa.")
         else:
-            with st.spinner("Učitavam test iz Google Sheetsa, ocjenjujem odgovore i pišem formativno vrednovanje..."):
-                client = get_gemini_client()
-                forms_srv = get_forms_service()
-                sheets_srv = get_sheets_service()
+            try:
+                with st.spinner("Učitavam test iz Google Sheetsa, ocjenjujem odgovore i pišem formativno vrednovanje..."):
+                    client = get_gemini_client()
+                    forms_srv = get_forms_service()
+                    sheets_srv = get_sheets_service()
 
-                loaded = load_test_from_sheet(sheets_srv, spreadsheet_id, form_id_input.strip())
-                if not loaded:
-                    st.error("Test s tim Form ID-jem nije pronađen u tablici.")
-                else:
-                    outcome_loaded, qs_loaded = loaded
-                    res = grade_all_responses(client, forms_srv, form_id_input.strip(), outcome_loaded, qs_loaded)
-                    save_results_to_sheet(sheets_srv, spreadsheet_id, form_id_input.strip(), res)
-                    st.session_state.results = res
-                    st.session_state.loaded_outcome = outcome_loaded
+                    loaded = load_test_from_sheet(sheets_srv, spreadsheet_id, form_id_input.strip())
+                    if not loaded:
+                        st.error("Test s tim Form ID-jem nije pronađen u tablici.")
+                    else:
+                        outcome_loaded, qs_loaded = loaded
+                        res = grade_all_responses(client, forms_srv, form_id_input.strip(), outcome_loaded, qs_loaded)
+                        added = save_results_to_sheet(sheets_srv, spreadsheet_id, form_id_input.strip(), res)
+                        st.session_state.results = res
+                        st.session_state.loaded_outcome = outcome_loaded
+                        st.info(
+                            f"U Google Sheets spremljeno je novih rezultata: {added} "
+                            f"(već postojeći su preskočeni: {len(res) - added})."
+                        )
+            except Exception as e:
+                st.error(f"Greška pri ispravljanju: {e}")
 
     if st.session_state.results is not None:
         results_list = st.session_state.results
         if len(results_list) == 0:
             st.info("Još nema zaprimljenih odgovora učenika na ovoj formi.")
         else:
-            st.dataframe(pd.DataFrame(results_list), use_container_width=True)
+            st.dataframe(
+                pd.DataFrame(results_list).drop(columns=["ResponseID"], errors="ignore"),
+                use_container_width=True,
+            )
             col_dl1, col_dl2 = st.columns(2)
             with col_dl1:
                 st.download_button(
@@ -537,7 +711,7 @@ with tab2:
             with col_dl2:
                 st.download_button(
                     label="⬇️ Preuzmi dokument (.docx)",
-                    data=build_docx_bytes(getattr(st.session_state, "loaded_outcome", ""), results_list),
+                    data=build_docx_bytes(st.session_state.loaded_outcome, results_list),
                     file_name="formativno_vrednovanje.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 )

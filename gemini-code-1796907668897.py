@@ -451,11 +451,15 @@ with tab1:
                     form_id, link = create_google_form(forms_srv, f"Provjera: {outcome_input.strip()[:35]}", qs)
                     st.success("Google Form je izrađen.")
                     st.write(link)
-                except Exception as e:
-                    st.warning("Google Form nije izrađen zbog greške na poslužitelju (npr. 500). Pitanja su prikazana ispod za ručno korištenje:")
-                    st.write(e)
-                    st.subheader("Generirana pitanja")
-                    st.json(qs)
+               except Exception as e:
+                   st.warning("Google Form trenutno nije dostupan (greška 500 na Google Forms poslužitelju). Pitanja su pripremljena ispod:")
+                   st.caption(f"Detalj greške: {e}")
+                   st.subheader("Generirana pitanja")
+                   if isinstance(qs, list):
+                      for i, q in enumerate(qs, start=1):
+                          st.markdown(f"**{i}.** {q}")
+                   else:
+                       st.write(qs)
                 share_form_with_email(drive_srv, form_id, teacher_email)
                 save_test_to_sheet(sheets_srv, spreadsheet_id, form_id, outcome_input.strip(), qs, link)
 

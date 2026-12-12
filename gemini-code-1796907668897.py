@@ -9,14 +9,14 @@ import streamlit as st
 from docx import Document
 from google import genai
 from google.auth.transport.requests import AuthorizedSession
-from google.oauth2 import service_account
+from google.auth.exceptions import RefreshError
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 SCOPES = [
     "https://www.googleapis.com/auth/forms.body",
     "https://www.googleapis.com/auth/forms.responses.readonly",
-    "https://www.googleapis.com/auth/drive.file",
     "https://www.googleapis.com/auth/spreadsheets",
 ]
 
@@ -33,19 +33,20 @@ def get_gemini_client():
 
 @st.cache_resource
 def get_credentials():
-    raw_json = st.secrets["GCP_SERVICE_ACCOUNT_JSON"]
-    info = json.loads(raw_json) if isinstance(raw_json, str) else dict(raw_json)
-    return service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
+    """Prijava tvojim osobnim Google računom preko OAuth refresh tokena (iz secrets)."""
+    return Credentials(
+        token=None,
+        refresh_token=st.secrets["OAUTH_REFRESH_TOKEN"],
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=st.secrets["OAUTH_CLIENT_ID"],
+        client_secret=st.secrets["OAUTH_CLIENT_SECRET"],
+        scopes=SCOPES,
+    )
 
 
 @st.cache_resource
 def get_forms_service():
     return build("forms", "v1", credentials=get_credentials())
-
-
-@st.cache_resource
-def get_drive_service():
-    return build("drive", "v3", credentials=get_credentials())
 
 
 @st.cache_resource
@@ -185,20 +186,7 @@ def save_results_to_sheet(sheets_service, spreadsheet_id: str, form_id: str, res
     return len(rows)
 
 
-# ---------------- Google Drive / Forms ----------------
-def share_form_with_email(drive_service, file_id: str, email: str):
-    if not email or "@" not in email:
-        return
-    try:
-        drive_service.permissions().create(
-            fileId=file_id,
-            body={"type": "user", "role": "writer", "emailAddress": email.strip()},
-            fields="id",
-        ).execute()
-    except Exception as e:
-        st.warning(f"Forma je izrađena, ali dijeljenje na e-mail nije uspjelo: {e}")
-
-
+# ---------------- Google Forms ----------------
 def publish_form(credentials, form_id: str):
     """
     Forme izrađene preko API-ja nakon 30. 6. 2026. nastaju kao neobjavljene
@@ -550,6 +538,17 @@ def build_excel_bytes(results: list[dict]) -> bytes:
     return buf.getvalue()
 
 
+def show_api_error(prefix: str, e: Exception):
+    if isinstance(e, RefreshError):
+        st.error(
+            "Google prijava više ne vrijedi (refresh token je istekao ili opozvan). "
+            "Ponovno pokreni skriptu get_refresh_token.py i u secrets upiši novi OAUTH_REFRESH_TOKEN. "
+            f"Detalji: {e}"
+        )
+    else:
+        st.error(f"{prefix}: {e}")
+
+
 # ---------------- UI ----------------
 st.title("📝 Generator Google Forms testa i formativnog vrednovanja")
 
@@ -574,10 +573,6 @@ with tab1:
         "Upiši temu ili obrazovni ishod",
         placeholder="npr. Učenik razlikuje obnovljive i neobnovljive izvore energije te objašnjava njihov utjecaj na okoliš.",
         height=90,
-    )
-    teacher_email = st.text_input(
-        "Tvoj Gmail (opcionalno — ako želiš vidjeti i uređivati formu na svom Google Driveu)",
-        placeholder="ucitelj@gmail.com",
     )
 
     col_a, col_b = st.columns(2)
@@ -625,7 +620,6 @@ with tab1:
             try:
                 with st.spinner("Kreiram formu, objavljujem je i spremam u Google Sheets..."):
                     forms_srv = get_forms_service()
-                    drive_srv = get_drive_service()
                     sheets_srv = get_sheets_service()
 
                     outcome_text = st.session_state.outcome
@@ -643,8 +637,6 @@ with tab1:
                             f"slati odgovore. Objavi je ručno u Google Formsu. Detalji: {e}"
                         )
 
-                    share_form_with_email(drive_srv, form_id, teacher_email)
-
                     try:
                         save_test_to_sheet(
                             sheets_srv, spreadsheet_id, form_id, outcome_text, st.session_state.questions, link
@@ -658,14 +650,13 @@ with tab1:
                 if e.resp.status >= 500:
                     st.error(
                         "Google je vratio internu grešku (5xx) i nakon nekoliko pokušaja. "
-                        "Ako se ponavlja svaki put, uzrok je vjerojatno u računu kojim aplikacija "
-                        "pristupa Google Formsu (servisni račun), a ne u pitanjima. "
+                        "Pokušaj ponovno za nekoliko minuta. "
                         f"Detalji: {e}"
                     )
                 else:
                     st.error(f"Greška pri izradi forme: {e}")
             except Exception as e:
-                st.error(f"Greška pri izradi forme: {e}")
+                show_api_error("Greška pri izradi forme", e)
 
     if st.session_state.responder_uri:
         st.success("Test je kreiran! Sačuvaj Form ID za kasnije ispravljanje.")
@@ -704,7 +695,7 @@ with tab2:
                             f"(već postojeći su preskočeni: {len(res) - added})."
                         )
             except Exception as e:
-                st.error(f"Greška pri ispravljanju: {e}")
+                show_api_error("Greška pri ispravljanju", e)
 
     if st.session_state.results is not None:
         results_list = st.session_state.results

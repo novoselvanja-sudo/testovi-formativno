@@ -448,19 +448,23 @@ with tab1:
 
                 qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
                 try:
-                    form_id, link = create_google_form(forms_srv, f"Provjera: {outcome_input.strip()[:35]}", qs)
-                    st.success("Google Form je izrađen.")
-                    st.write(link)
+        form_id, link = create_google_form(forms_srv, f"Provjera: {outcome_input.strip()[:35]}", qs)
+        st.success("Google Form je izrađen.")
+        st.write(link)
+        if teacher_email:
+            share_form_with_email(drive_srv, form_id, teacher_email)
                 except Exception as e:
-                    st.warning("Google Form trenutno nije dostupan (greška 500 na Google Forms poslužitelju). Pitanja su pripremljena ispod:")
+                    st.warning("Google Form nije izrađen zbog greške na poslužitelju (npr. 500). Pitanja su pripremljena ispod:")
                     st.caption(f"Detalj greške: {e}")
                     st.subheader("Generirana pitanja")
-                    if isinstance(qs, list):
-                       for i, q in enumerate(qs, start=1):
-                           st.markdown(f"**{i}.** {q}")
-                    else:
-                       st.write(qs)
-                share_form_with_email(drive_srv, form_id, teacher_email)
+                    for i, q in enumerate(qs, start=1):
+                       st.markdown(f"**{i}. ({q.get('max_points', '')} bod.)** {q.get('question', '')}")
+                       if q.get("options"):
+                           st.write("Odgovori:", ", ".join(q["options"]))
+                       if q.get("correct_answer"):
+                           st.caption(f"Točan odgovor: {q['correct_answer']}")
+                       if q.get("rubric_or_key"):
+                          st.caption(f"Kriterij / ključ: {q['rubric_or_key']}")
                 save_test_to_sheet(sheets_srv, spreadsheet_id, form_id, outcome_input.strip(), qs, link)
 
                 st.session_state.form_id = form_id

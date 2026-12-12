@@ -813,4 +813,3 @@ with tab2:
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 )
 
-```

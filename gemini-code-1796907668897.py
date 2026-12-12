@@ -447,6 +447,8 @@ with tab1:
                 sheets_srv = get_sheets_service()
 
                 qs = generate_questions(client, outcome_input.strip(), int(num_mcq), int(num_open))
+                form_id = None
+                link = None
                 try:
                     form_id, link = create_google_form(forms_srv, f"Provjera: {outcome_input.strip()[:35]}", qs)
                     st.success("Google Form je izrađen.")

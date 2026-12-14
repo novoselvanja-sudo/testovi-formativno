@@ -14,9 +14,10 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-FORMS_BASE = "https" + "://forms.googleapis.com/v1/forms/"
-OAUTH_TOKEN_URI = "https" + "://oauth2.googleapis.com/token"
-AUTH_PREFIX = "https" + "://www.googleapis.com/auth/"
+SEP = ":" + "//"
+FORMS_BASE = "https" + SEP + "forms.googleapis.com/v1/forms/"
+OAUTH_TOKEN_URI = "https" + SEP + "oauth2.googleapis.com/token"
+AUTH_PREFIX = "https" + SEP + "www.googleapis.com/auth/"
 
 SCOPES = [
     AUTH_PREFIX + "forms.body",

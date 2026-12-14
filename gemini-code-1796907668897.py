@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import io
@@ -16,9 +15,9 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 SCOPES = [
-    "[https://www.googleapis.com/auth/forms.body](https://www.googleapis.com/auth/forms.body)",
-    "[https://www.googleapis.com/auth/forms.responses.readonly](https://www.googleapis.com/auth/forms.responses.readonly)",
-    "[https://www.googleapis.com/auth/spreadsheets](https://www.googleapis.com/auth/spreadsheets)",
+    "https://www.googleapis.com/auth/forms.body",
+    "https://www.googleapis.com/auth/forms.responses.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
 ]
 
 MODEL_NAME = "gemini-2.5-flash"
@@ -53,7 +52,7 @@ def get_credentials():
     return Credentials(
         token=None,
         refresh_token=st.secrets["OAUTH_REFRESH_TOKEN"],
-        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
+        token_uri="https://oauth2.googleapis.com/token",
         client_id=st.secrets["OAUTH_CLIENT_ID"],
         client_secret=st.secrets["OAUTH_CLIENT_SECRET"],
         scopes=SCOPES,
@@ -220,7 +219,7 @@ def publish_form(credentials, form_id: str):
     i ne primaju odgovore dok se eksplicitno ne objave (forms.setPublishSettings).
     """
     session = AuthorizedSession(credentials)
-    url = "https://forms.googleapis.com/v1/forms/" + form_id + ":setPublishSettings"
+    url = "[https://forms.googleapis.com/v1/forms/](https://forms.googleapis.com/v1/forms/)" + form_id + ":setPublishSettings"
     resp = session.post(
         url,
         json={
@@ -812,4 +811,3 @@ with tab2:
                     file_name="formativno_vrednovanje.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 )
-

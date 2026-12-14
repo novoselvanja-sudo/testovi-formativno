@@ -383,7 +383,9 @@ def validate_questions(raw_questions: list) -> list[dict]:
     return valid
 
 
-def create_google_form(service, title: str, questions: list[dict]) -> tuple[str, str]:
+def create_google_form(service, created = service.forms().create(
+    body={"info": {"title": "Test kviz"}}
+).execute(num_retries=3): str, questions: list[dict]) -> tuple[str, str]:
     created = service.forms().create(
         body={"info": {"title": title}}
     ).execute(num_retries=3)

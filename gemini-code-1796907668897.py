@@ -384,8 +384,9 @@ def validate_questions(raw_questions: list) -> list[dict]:
 
 
 def create_google_form(service, title: str, questions: list[dict]) -> tuple[str, str]:
+    # Google Forms API u forms.create dopušta isključivo info.title (documentTitle ovdje izaziva HttpError 500)
     created = service.forms().create(
-        body={"info": {"title": title, "documentTitle": title}}
+        body={"info": {"title": title}}
     ).execute(num_retries=3)
     form_id = created["formId"]
     responder_uri = created["responderUri"]
@@ -871,42 +872,50 @@ with tab2:
                     else:
                         grade_loaded, outcome_loaded, qs_loaded = loaded
                         res = grade_all_responses(
-                            client, forms_srv, form_id_input.strip(), grade_loaded, outcome_loaded, qs_loaded
+                            client,
+                            forms_srv,
+                            form_id_input.strip(),
+                            grade_loaded,
+                            outcome_loaded,
+                            qs_loaded,
                         )
-                        added = save_results_to_sheet(sheets_srv, spreadsheet_id, form_id_input.strip(), res)
-                        st.session_state.results = res
-                        st.session_state.loaded_outcome = outcome_loaded
-                        st.session_state.loaded_grade = grade_loaded
-                        st.info(
-                            f"Razred: **{grade_loaded}** | U Google Sheets spremljeno novih rezultata: {added} "
-                            f"(već postojeći su preskočeni: {len(res) - added})."
-                        )
+                        if not res:
+                            st.info("Još nema predanih učeničkih odgovora za ovaj test.")
+                        else:
+                            added = save_results_to_sheet(
+                                sheets_srv, spreadsheet_id, form_id_input.strip(), res
+                            )
+                            st.session_state.results = res
+                            st.session_state.loaded_outcome = outcome_loaded
+                            st.session_state.loaded_grade = grade_loaded
+                            st.success(
+                                f"Ispravljeno ukupno {len(res)} odgovora (novih spremljeno u tablicu: {added})."
+                            )
             except Exception as e:
-                show_api_error("Greška pri ispravljanju", e)
+                show_api_error("Greška pri ispravljanju odgovora", e)
 
-    if st.session_state.results is not None:
-        results_list = st.session_state.results
-        if len(results_list) == 0:
-            st.info("Još nema zaprimljenih odgovora učenika na ovoj formi.")
-        else:
-            st.dataframe(
-                pd.DataFrame(results_list).drop(columns=["ResponseID"], errors="ignore"),
-                use_container_width=True,
+    if st.session_state.results:
+        df_display = pd.DataFrame(st.session_state.results).drop(columns=["ResponseID"], errors="ignore")
+        st.dataframe(df_display, use_container_width=True, hide_index=True)
+
+        col_d1, col_d2 = st.columns(2)
+        with col_d1:
+            docx_data = build_docx_bytes(
+                st.session_state.loaded_grade,
+                st.session_state.loaded_outcome,
+                st.session_state.results,
             )
-            col_dl1, col_dl2 = st.columns(2)
-            with col_dl1:
-                st.download_button(
-                    label="⬇️ Preuzmi tablicu (.xlsx)",
-                    data=build_excel_bytes(results_list),
-                    file_name="formativno_vrednovanje.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-            with col_dl2:
-                st.download_button(
-                    label="⬇️ Preuzmi dokument (.docx)",
-                    data=build_docx_bytes(
-                        st.session_state.loaded_grade, st.session_state.loaded_outcome, results_list
-                    ),
-                    file_name="formativno_vrednovanje.docx",
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                )
+            st.download_button(
+                "Preuzmi Word izvještaj (.docx)",
+                data=docx_data,
+                file_name="formativno_vrednovanje.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        with col_d2:
+            xlsx_data = build_excel_bytes(st.session_state.results)
+            st.download_button(
+                "Preuzmi Excel tablicu (.xlsx)",
+                data=xlsx_data,
+                file_name="formativno_vrednovanje.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )

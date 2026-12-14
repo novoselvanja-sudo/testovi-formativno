@@ -14,10 +14,14 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
+FORMS_BASE = "https" + "://forms.googleapis.com/v1/forms/"
+OAUTH_TOKEN_URI = "https" + "://oauth2.googleapis.com/token"
+AUTH_PREFIX = "https" + "://www.googleapis.com/auth/"
+
 SCOPES = [
-    "https://www.googleapis.com/auth/forms.body",
-    "https://www.googleapis.com/auth/forms.responses.readonly",
-    "https://www.googleapis.com/auth/spreadsheets",
+    AUTH_PREFIX + "forms.body",
+    AUTH_PREFIX + "forms.responses.readonly",
+    AUTH_PREFIX + "spreadsheets",
 ]
 
 MODEL_NAME = "gemini-2.5-flash"
@@ -52,7 +56,7 @@ def get_credentials():
     return Credentials(
         token=None,
         refresh_token=st.secrets["OAUTH_REFRESH_TOKEN"],
-        token_uri="https://oauth2.googleapis.com/token",
+        token_uri=OAUTH_TOKEN_URI,
         client_id=st.secrets["OAUTH_CLIENT_ID"],
         client_secret=st.secrets["OAUTH_CLIENT_SECRET"],
         scopes=SCOPES,
@@ -102,7 +106,6 @@ def ensure_sheets_tabs(sheets_service, spreadsheet_id: str):
             spreadsheetId=spreadsheet_id, body={"requests": requests}
         ).execute()
 
-    # Zaglavlja za Testovi (uključuje stupac Razred u F1)
     res_t = sheets_service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id, range="Testovi!A1:F1"
     ).execute()
@@ -121,7 +124,6 @@ def ensure_sheets_tabs(sheets_service, spreadsheet_id: str):
             body={"values": [["Razred"]]},
         ).execute()
 
-    # Zaglavlja za Rezultati
     res_r = sheets_service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id, range="Rezultati!A1:G1"
     ).execute()
@@ -219,9 +221,9 @@ def publish_form(credentials, form_id: str):
     i ne primaju odgovore dok se eksplicitno ne objave (forms.setPublishSettings).
     """
     session = AuthorizedSession(credentials)
-    url = "[https://forms.googleapis.com/v1/forms/](https://forms.googleapis.com/v1/forms/)" + form_id + ":setPublishSettings"
+    endpoint = FORMS_BASE + form_id + ":setPublishSettings"
     resp = session.post(
-        url,
+        endpoint,
         json={
             "publishSettings": {
                 "publishState": {"isPublished": True, "isAcceptingResponses": True}
@@ -654,7 +656,6 @@ with tab1:
     with col_b:
         num_open = st.number_input("Broj pitanja otvorenog tipa - kratki odgovor (2 boda)", min_value=0, max_value=10, value=2)
 
-    # Korak 1: generiranje pitanja
     if st.button("Generiraj pitanja", type="primary", key="btn_generate"):
         if not outcome_input.strip():
             st.warning("Najprije upiši temu ili obrazovni ishod.")
@@ -680,7 +681,6 @@ with tab1:
             except Exception as e:
                 st.error(f"Greška pri generiranju pitanja: {e}")
 
-    # Korak 2: pregled pitanja + izrada forme
     if st.session_state.questions:
         with st.expander(f"Pregled generiranih pitanja i kriterija ({st.session_state.grade})", expanded=True):
             for i, q in enumerate(st.session_state.questions, start=1):

@@ -384,12 +384,12 @@ def validate_questions(raw_questions: list) -> list[dict]:
 
 
 def create_google_form(service, title: str, questions: list[dict]) -> tuple[str, str]:
-    # Google Forms API u forms.create dopušta isključivo info.title (documentTitle ovdje izaziva HttpError 500)
     created = service.forms().create(
         body={"info": {"title": title}}
     ).execute(num_retries=3)
     form_id = created["formId"]
     responder_uri = created["responderUri"]
+    st.caption(f"Kreiran prazan Form ID: {form_id}")
 
     requests_body = [
         {
@@ -430,7 +430,6 @@ def create_google_form(service, title: str, questions: list[dict]) -> tuple[str,
         else:
             question_payload = {
                 "required": True,
-                "grading": {"pointValue": max_pts},
                 "textQuestion": {"paragraph": False},
             }
 
